@@ -1,0 +1,213 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect IELTS to Google Sheets</title><style>
+:root{font:17px/1.6 system-ui,sans-serif;color:#203d35;background:#f5f3ec}body{max-width:900px;margin:48px auto;padding:0 24px 64px}h1{font-size:clamp(2rem,5vw,3rem);line-height:1.12}h2{font-size:1.3rem}section,details{background:#fff;border:1px solid #d7dfd6;border-radius:16px;padding:24px;margin:20px 0}a{color:#176646}button,.button{display:inline-block;padding:12px 18px;border:1px solid #176646;border-radius:9px;background:#176646;color:white;font:inherit;cursor:pointer;text-decoration:none;margin:6px 8px 6px 0}textarea{width:100%;box-sizing:border-box;height:340px;font:13px/1.5 monospace;padding:12px;border:1px solid #92a99b;border-radius:8px}summary{font-weight:700;cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}li{margin:12px 0}:focus-visible{outline:3px solid #d7892f;outline-offset:3px}.muted{color:#56685e}</style></head><body>
+<p class="muted">YOUR IELTS WORKSPACE · OPTIONAL CLOUD SYNC</p><h1>Your progress, also in Google Sheets.</h1><p>Keep studying in the app. After this one-time setup, it sends your progress to your private spreadsheet. Allow about 5–10 minutes.</p>
+<a class="button" href="https://docs.google.com/spreadsheets/d/1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288/edit" target="_blank" rel="noopener">Open your Google Sheet ↗</a>
+<section><h2>1. Paste the script</h2><p>In your Google Sheet, choose <strong>Extensions → Apps Script</strong>. Preserve any existing project code first. Copy the complete script below, paste it into <strong>Code.gs</strong>, and save.</p><details><summary>Script to copy</summary><button id="copy">Copy complete script</button><span id="copyStatus" role="status"></span><textarea id="code" readonly aria-label="Complete Apps Script source" spellcheck="false">/** IELTS app → Google Sheets bridge, protocol 1.
+ * Paste into Extensions → Apps Script in the intended spreadsheet.
+ * Run setupIELTSSync, then deploy as a web app: execute as Me, access Anyone.
+ * The endpoint is public; all writes require the generated connection key.
+ * No scores, notes, drafts or keys are exposed by GET/JSONP.
+ */
+const IELTS_SHEET_ID = &#39;1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288&#39;;
+const IELTS_COLUMNS = {Overview:2,Tasks:7,Scores:12,Errors:9,Journal:4,Drafts:5};
+const IELTS_PREFIX = &#39;IELTS Sync - &#39;;
+
+function setupIELTSSync() {
+  const ss=SpreadsheetApp.getActiveSpreadsheet();
+  if(!ss || ss.getId()!==IELTS_SHEET_ID)throw new Error(&#39;Open Apps Script from the linked IELTS Google Sheet. This script is bound to a different spreadsheet.&#39;);
+  const props=PropertiesService.getScriptProperties();
+  let token=props.getProperty(&#39;IELTS_TOKEN&#39;);
+  if(!token){token=Utilities.getUuid().replace(/-/g,&#39;&#39;)+Utilities.getUuid().replace(/-/g,&#39;&#39;);props.setProperty(&#39;IELTS_TOKEN&#39;,token);}
+  props.setProperty(&#39;IELTS_READY&#39;,&#39;1&#39;);
+  // Setup creates no tabs and does not overwrite spreadsheet contents.
+  SpreadsheetApp.getUi().alert(&#39;IELTS connection key&#39;, &#39;Copy this key into Cloud Sync in your IELTS app. Keep it private.\n\n&#39;+token, SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function doPost(e) {
+  let request;
+  try{request=JSON.parse(e.postData.contents);}catch(err){return json_({ok:false,code:&#39;INVALID&#39;});}
+  if(!request || request.protocol!==1 || !/^[a-f0-9]{48}$/.test(request.requestId||&#39;&#39;))return json_({ok:false,code:&#39;INVALID&#39;});
+  const props=PropertiesService.getScriptProperties();
+  if(props.getProperty(&#39;IELTS_READY&#39;)!==&#39;1&#39;)return receipt_(request,{ok:false,code:&#39;NOT_READY&#39;});
+  if(!equalKey_(request.token,props.getProperty(&#39;IELTS_TOKEN&#39;)))return receipt_(request,{ok:false,code:&#39;AUTH&#39;});
+  if(![&#39;hello&#39;,&#39;save&#39;].includes(request.action))return receipt_(request,{ok:false,code:&#39;INVALID&#39;});
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(3000))return receipt_(request,{ok:false,code:&#39;BUSY&#39;});
+  let statusSheet;
+  try{
+    const meta=JSON.parse(props.getProperty(&#39;IELTS_COMMIT&#39;)||&#39;{&quot;revision&quot;:0}&#39;);
+    if(request.action===&#39;hello&#39;)return receipt_(request,{ok:true,revision:meta.revision,sheetId:IELTS_SHEET_ID});
+    // A retried POST after a lost response must not write a second time.
+    if(meta.requestId===request.requestId)return receipt_(request,{ok:true,revision:meta.revision,savedAt:meta.savedAt});
+    if(!Number.isSafeInteger(request.expectedRevision)||request.expectedRevision!==meta.revision)return receipt_(request,{ok:false,code:&#39;CONFLICT&#39;,revision:meta.revision});
+    if(!validPayload_(request))return receipt_(request,{ok:false,code:&#39;INVALID&#39;});
+    const ss=SpreadsheetApp.openById(IELTS_SHEET_ID),sheets={};
+    // Check all ownership before changing any managed data. Sheet IDs, rather
+    // than just names, prevent accidental writes to an unrelated same-name tab.
+    for(const name of [...Object.keys(IELTS_COLUMNS),&#39;Snapshot&#39;])sheets[name]=managedSheet_(ss,props,name);
+    const savedAt=new Date().toISOString();statusSheet=sheets.Overview;
+    sheets.Overview.getRange(1,1,1,2).setValues([[&#39;Sync status&#39;,&#39;Updating — wait for confirmation in the app&#39;]]);
+    SpreadsheetApp.flush();
+    for(const name of Object.keys(IELTS_COLUMNS)){
+      const rows=name===&#39;Overview&#39;?[request.tables.Overview[0],[&#39;Sync status&#39;,&#39;Updating — wait for confirmation in the app&#39;],[&#39;Last confirmed save (UTC)&#39;,meta.savedAt||&#39;Not yet saved&#39;],[&#39;Revision being saved&#39;,meta.revision+1],...request.tables.Overview.slice(1)]:request.tables[name];
+      writeTable_(sheets[name],rows,IELTS_COLUMNS[name]);
+    }
+    writeSnapshot_(sheets.Snapshot,request,meta.revision+1,savedAt);
+    SpreadsheetApp.flush();
+    statusSheet.getRange(2,2,2,1).setValues([[&#39;Saved&#39;],[savedAt]]);
+    SpreadsheetApp.flush();
+    // Commit only after every tab and the recovery snapshot have been flushed.
+    const commit={revision:meta.revision+1,requestId:request.requestId,savedAt};
+    props.setProperty(&#39;IELTS_COMMIT&#39;,JSON.stringify(commit));
+    return receipt_(request,{ok:true,revision:commit.revision,savedAt});
+  }catch(err){
+    try{if(statusSheet){statusSheet.getRange(2,2).setValue(&#39;Update incomplete — check Cloud Sync in the app&#39;);SpreadsheetApp.flush();}}catch(ignore){}
+    // No raw exception/stack, sheet content or credentials leave this endpoint.
+    return receipt_(request,{ok:false,code:&#39;WRITE_FAILED&#39;});
+  }finally{lock.releaseLock();}
+}
+
+function doGet(e) {
+  const p=e&amp;&amp;e.parameter||{};
+  if(p.action!==&#39;receipt&#39;||!/^[a-f0-9]{48}$/.test(p.requestId||&#39;&#39;)||!/^IELTS_receipt_[a-f0-9]{48}$/.test(p.callback||&#39;&#39;))return json_({service:&#39;IELTS sync bridge&#39;,protocol:1});
+  // Read-only JSONP carries only a receipt for an unguessable request ID.
+  // It never returns the connection key or any personal study content.
+  const cached=CacheService.getScriptCache().get(&#39;receipt:&#39;+p.requestId);
+  const value=cached?JSON.parse(cached):{protocol:1,requestId:p.requestId,ok:false,code:&#39;PENDING&#39;};
+  return ContentService.createTextOutput(p.callback+&#39;(&#39;+JSON.stringify(value)+&#39;);&#39;).setMimeType(ContentService.MimeType.JAVASCRIPT);
+}
+
+function equalKey_(a,b){if(typeof a!==&#39;string&#39;||typeof b!==&#39;string&#39;||a.length!==64||b.length!==64)return false;let diff=0;for(let i=0;i&lt;64;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}
+function json_(value){return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON);}
+function receipt_(request,value){const receipt={protocol:1,requestId:request.requestId,...value};CacheService.getScriptCache().put(&#39;receipt:&#39;+request.requestId,JSON.stringify(receipt),600);return json_(receipt);}
+function validPayload_(r){
+  if(typeof r.snapshot!==&#39;string&#39;||r.snapshot.length&gt;1000000||!r.tables||JSON.stringify(r).length&gt;1500000)return false;
+  let state;try{state=JSON.parse(r.snapshot);}catch{return false;}
+  if(!state||state.version!==2||!state.checkedTasks||!state.mocks||!Array.isArray(state.errors)||!state.drafts)return false;
+  if(Object.keys(r.tables).sort().join(&#39;,&#39;)!==Object.keys(IELTS_COLUMNS).sort().join(&#39;,&#39;))return false;
+  for(const name of Object.keys(IELTS_COLUMNS)){
+    const rows=r.tables[name];if(!Array.isArray(rows)||rows.length&lt;1||rows.length&gt;10000)return false;
+    for(const row of rows){if(!Array.isArray(row)||row.length!==IELTS_COLUMNS[name])return false;for(const value of row)if(!(typeof value===&#39;boolean&#39;||typeof value===&#39;number&#39;&amp;&amp;Number.isFinite(value)||typeof value===&#39;string&#39;&amp;&amp;value.length&lt;=45000))return false;}
+  }
+  return true;
+}
+function managedSheet_(ss,props,name){
+  const key=&#39;IELTS_TAB_&#39;+name,stored=props.getProperty(key),title=IELTS_PREFIX+name;
+  if(stored){const sheet=ss.getSheets().find(s=&gt;String(s.getSheetId())===stored);if(!sheet)throw new Error(&#39;A managed tab was deleted; restore it before syncing.&#39;);return sheet;}
+  if(ss.getSheetByName(title))throw new Error(&#39;A same-name tab already exists. Rename it before syncing.&#39;);
+  const sheet=ss.insertSheet(title);props.setProperty(key,String(sheet.getSheetId()));return sheet;
+}
+function safeCell_(value){return typeof value===&#39;string&#39;&amp;&amp;/^[\s\u0000-\u001f]*[=+@-]/.test(value)?&quot;&#39;&quot;+value:value;}
+function writeTable_(sheet,rows,columns){
+  if(sheet.getMaxRows()&lt;rows.length)sheet.insertRowsAfter(sheet.getMaxRows(),rows.length-sheet.getMaxRows());
+  if(sheet.getMaxColumns()&lt;columns)sheet.insertColumnsAfter(sheet.getMaxColumns(),columns-sheet.getMaxColumns());
+  const oldRows=sheet.getLastRow();
+  sheet.getRange(1,1,rows.length,columns).setValues(rows.map(row=&gt;row.map(safeCell_)));
+  if(oldRows&gt;rows.length)sheet.getRange(rows.length+1,1,oldRows-rows.length,columns).clearContent();
+  sheet.setFrozenRows(1);
+  sheet.getRange(1,1,1,columns).setBackground(&#39;#183f35&#39;).setFontColor(&#39;#ffffff&#39;).setFontWeight(&#39;bold&#39;);
+  sheet.getRange(1,1,rows.length,columns).setWrap(true).setVerticalAlignment(&#39;top&#39;);
+  sheet.setColumnWidths(1,columns,150);
+  const name=sheet.getName();
+  if(name.endsWith(&#39;Overview&#39;))sheet.setColumnWidth(2,480);
+  if(name.endsWith(&#39;Tasks&#39;)){sheet.setColumnWidth(3,260);sheet.setColumnWidth(5,520);}
+  if(name.endsWith(&#39;Scores&#39;)){sheet.setColumnWidth(11,220);sheet.setColumnWidth(12,420);}
+  if(name.endsWith(&#39;Errors&#39;)){sheet.setColumnWidth(4,320);sheet.setColumnWidth(5,420);sheet.setColumnWidth(7,280);}
+  if(name.endsWith(&#39;Journal&#39;))sheet.setColumnWidth(4,560);
+  if(name.endsWith(&#39;Drafts&#39;))sheet.setColumnWidths(2,4,400);
+}
+function writeSnapshot_(sheet,request,revision,savedAt){
+  const existing=sheet.getLastRow()?sheet.getRange(1,1,sheet.getLastRow(),2).getValues():[];
+  // Preserve the previous committed JSON even if a request is replayed after a
+  // failure between the snapshot write and commit metadata update.
+  const sameAttempt=existing[0]&amp;&amp;existing[0][0]===&#39;request:&#39;+request.requestId;
+  const previous=existing.map(row=&gt;row[sameAttempt?1:0]||&#39;&#39;);
+  const current=[&#39;request:&#39;+request.requestId,&#39;revision:&#39;+revision,&#39;savedAt:&#39;+savedAt];
+  for(let i=0;i&lt;request.snapshot.length;i+=30000)current.push(&#39;json:&#39;+request.snapshot.slice(i,i+30000));
+  const count=Math.max(current.length,previous.length),rows=[];
+  for(let i=0;i&lt;count;i++)rows.push([current[i]||&#39;&#39;,previous[i]||&#39;&#39;]);
+  if(sheet.getMaxRows()&lt;count)sheet.insertRowsAfter(sheet.getMaxRows(),count-sheet.getMaxRows());
+  sheet.getRange(1,1,count,2).setValues(rows);sheet.hideSheet();
+}
+</textarea></details></section>
+<section><h2>2. Get your connection key</h2><p>Select <strong>setupIELTSSync</strong> in the function selector, then click <strong>Run</strong>. Review and authorize your own script when Google asks. Return to the Sheet to copy the connection key from its dialog. Keep it private.</p></section>
+<section><h2>3. Deploy the bridge</h2><ol><li>Choose <strong>Deploy → New deployment → Web app</strong>.</li><li>Set <strong>Execute as: Me</strong> and <strong>Who has access: Anyone</strong>.</li><li>Click <strong>Deploy</strong>. Copy the web app URL ending in <strong>/exec</strong>.</li></ol><p class="muted">The bridge endpoint is reachable publicly but requires your connection key to write. Keep your Google Sheet private. If your account does not allow this deployment setting, this bridge needs a different approved setup.</p></section>
+<section><h2>4. Connect your app</h2><p>Return to your usual IELTS app. Click <strong>Cloud sync off</strong>, paste the URL and key, and select <strong>Connect & check</strong>. Then choose <strong>Use this browser’s progress</strong>.</p><p>Wait for <strong>Saved to Google Sheets</strong>, then open <strong>IELTS Sync - Overview</strong> in your sheet. Make a small real change in the app and verify it appears in the matching sync tab.</p></section>
+<section><h2>What to expect</h2><p>Uploads start about five seconds after your last change. Keep the app open until confirmation. Offline work stays saved here and retries when you reconnect or reopen the app.</p><p>Use the tabs beginning <strong>IELTS Sync -</strong> to view progress. Existing tabs and your local Excel file stay separate. Enter progress in the app; edits in the sheet do not return to it.</p><p class="muted">The connector has local automated tests. Live Google saving still needs the deployment and first connection check above.</p></section>
+<details><summary>Full instructions, troubleshooting and recovery</summary><pre># Connect your IELTS app to Google Sheets
+
+The connector is built. It becomes active after you deploy the script in your Google account and connect it in the app. Allow about 5–10 minutes for the first setup. No one-minute timer trigger is needed.
+
+## 1. Install the script in your sheet
+
+1. Open [your IELTS Google Sheet](https://docs.google.com/spreadsheets/d/1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288/edit) with the account that owns it or has editing access.
+2. Choose **Extensions → Apps Script**. If this project already contains code, keep a copy before editing. Existing `doGet`, `doPost` or same-name functions need to be combined rather than duplicated.
+3. Paste the complete contents of **Code.gs** from this folder into the Apps Script editor. Save it. The sheet ID is already filled in for your link.
+4. Select **setupIELTSSync** in the function selector and click **Run**. Authorize your own script to access spreadsheets when Google asks. Review the app identity and permissions. If your account blocks the script, stop and use the account&#39;s supported approval process.
+5. Return to the Google Sheet. A dialog shows your **connection key**. Copy it temporarily; do not send it in chat or share it. Run `setupIELTSSync` again if you need to see the same key.
+
+Setup does not change existing sheet data. The first confirmed upload creates the sync tabs.
+
+## 2. Deploy the bridge
+
+1. In Apps Script, choose **Deploy → New deployment**.
+2. Choose the gear icon / deployment type **Web app**.
+3. Set **Execute as: Me**, and **Who has access: Anyone**. This refers to the bridge endpoint, not to your spreadsheet&#39;s sharing settings. The supplied code requires your private connection key for every upload and exposes no study content through its public status endpoint.
+4. Click **Deploy** and copy the **Web app URL** ending in `/exec`. Use this URL, not the script editor URL or `/dev` test URL.
+
+Keep the Google Sheet&#39;s existing private sharing settings. If “Anyone” is unavailable under your account&#39;s rules, this local-file bridge cannot connect with those deployment settings; do not make the sheet public as a workaround.
+
+## 3. Connect the app
+
+1. Open your usual IELTS HTML app in the same browser and file location as before.
+2. Click **Cloud sync off** at the top.
+3. Paste the **Web app URL** and **connection key**, then select **Connect &amp; check**.
+4. When the app verifies the correct sheet, select **Use this browser&#39;s progress**. If a synced copy already exists, review the sheet before replacing it.
+5. Keep the app open until the top status says **Saved to Google Sheets**. Open the sheet and check **IELTS Sync - Overview** for its save time.
+6. Make a small real change, such as checking a completed task. Wait for confirmation, then verify the corresponding row in **IELTS Sync - Tasks**. This is the first live connection check; local automated tests cannot substitute for deployment in your account.
+
+## What updates
+
+The bridge adds six viewing tabs to the linked spreadsheet:
+
+| Tab | Contents |
+| --- | --- |
+| IELTS Sync - Overview | Save status, timestamp, progress totals and plan dates |
+| IELTS Sync - Tasks | All original/custom tasks, planned dates and true/false completion values |
+| IELTS Sync - Scores | Scores, sources, notes and full-mock estimates; partial tests have no overall band |
+| IELTS Sync - Errors | Mistakes, corrections, successful retests and mastery |
+| IELTS Sync - Journal | Reflections, study sessions, weekly priorities, book checkboxes and study dates |
+| IELTS Sync - Drafts | Writing/speaking questions, responses, feedback and review checklists |
+
+A hidden **IELTS Sync - Snapshot** tab retains the current and previous uploaded progress snapshots for recovery. Existing tabs are preserved and are **not** updated; use the tabs beginning **IELTS Sync -** to view app progress. Do not rename, repurpose or manually edit these generated tabs. Their contents are replaced on the next upload.
+
+This is **app → sheet** syncing. Spreadsheet edits do not return to the app. The local Excel workbook stays separate. Use the same browser for daily work; changing devices requires a JSON backup transfer and a new connection, not automatic cloud download.
+
+## Everyday saving
+
+- The browser saves progress immediately. Google uploads start about five seconds after the last change. Network and Apps Script processing add time.
+- Keep the app open until confirmation. Pending work is retained locally and retried while the app is open or when reopened. Nothing runs after the app is closed.
+- Offline? Continue in the already-open/local app. Reconnect to the internet and wait for the Google confirmation. **Sync now** is available in Cloud Sync.
+- Use one app tab at a time. A newer cloud revision pauses an older connection instead of overwriting it. Review the sheet and transfer a JSON backup from the device with the desired progress before reconnecting.
+- A reset or JSON restore disconnects cloud sync before replacing local progress. Reconnect explicitly if you want the replacement uploaded.
+- Download JSON backups regularly. They exclude the connection key. Timer state, the active screen and the backup timestamp are local-only; study content is mirrored.
+- Disconnect stops future uploads. A request already sent can still finish. Disconnect does not delete the Google Sheet&#39;s saved data.
+
+## If it stays pending
+
+- Check your internet connection, `/exec` URL, deployment access and connection key. Google script/account quotas can delay uploads. The app never treats an unconfirmed POST as a successful save.
+- If a key is rejected, run setup again and reconnect with that key.
+- If a managed tab was deleted, restore it using Google Sheets history. If an unrelated tab already had a generated name before setup, rename that unrelated tab and retry. The script refuses to overwrite it.
+- If the script was edited after deployment, use **Deploy → Manage deployments → Edit → New version → Deploy**. Saving code alone does not update an existing deployment.
+- Sync limits: about 1 MB for a progress snapshot, 1.5 MB for the full request, 45,000 characters per displayed cell and 10,000 rows per tab. Download/archive unusually large drafts before clearing them in the app.
+- To revoke a connection, archive its deployment or remove the `IELTS_TOKEN` script property under **Project Settings → Script properties**, then run setup to generate a new key. Existing devices will need the new key.
+
+Advanced recovery: unhide **IELTS Sync - Snapshot**. Column A is the latest snapshot; B is the previous one. In the desired column, join the rows beginning `json:` in order, removing only that prefix from each row. Save the joined text as a `.json` file, then restore it through the app&#39;s normal backup flow. The other rows contain request/revision metadata, not JSON. Prefer a regular downloaded backup when available.
+
+## Verification and documentation
+
+The app and bridge have local tests for confirmation, retries, conflicts, auth rejection, formula-safe cell text, score projection and preservation of unrelated tabs. They have not yet been deployed or tested against your live Google account. The current browser tools could not verify the local UI. This guide supersedes the earlier manual&#39;s statements that no Google Sheets connection is available.
+
+References: [Apps Script web app deployment](https://developers.google.com/apps-script/guides/web), [Content Service and read-only JSONP](https://developers.google.com/apps-script/guides/content), [LockService](https://developers.google.com/apps-script/reference/lock/lock-service).
+</pre></details>
+<script>document.getElementById('copy').onclick=async()=>{const box=document.getElementById('code'),status=document.getElementById('copyStatus');try{await navigator.clipboard.writeText(box.value);status.textContent='Script copied';}catch{box.focus();box.select();status.textContent='Script selected — press Ctrl+C to copy';}};</script></body></html>

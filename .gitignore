@@ -1,0 +1,8 @@
+*.json
+*.xlsx
+*.pdf
+*.csv
+.env*
+originals/
+outputs/
+_maintenance/
