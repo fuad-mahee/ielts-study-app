@@ -149,7 +149,7 @@ window.addEventListener('storage',e=>{if(e.key===KEY){loadMessage='Progress chan
 if(state.activeTab==='today')state.spotlightDay=nextDay();
 render();setInterval(timerUI,500);
 
-// Optional, one-way Google Sheets mirror. Credentials never enter progress backups.
+// Cross-device Google Sheets snapshot sync. Credentials never enter progress backups.
 const CLOUD_KEY='ielts_google_sync_v1';
 const SHEET_URL='https://docs.google.com/spreadsheets/d/1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288/edit';
 let cloud={enabled:false},cloudReady=false,cloudBusy=false,cloudTimer=null,cloudMessage='Cloud sync off',cloudEpoch=0;
@@ -161,7 +161,7 @@ function cloudStatus(message){if(message)cloudMessage=message;const el=$('#cloud
 function cloudChanged(){if(!cloudReady||!cloud.enabled||cloud.blocked)return;clearTimeout(cloudTimer);if(!storageOK){cloudStatus('Sync paused · browser storage needs attention');return;}const dirty=cloud.pending||cloud.ack!==cloudSnapshot();cloudStatus(dirty?'Google Sheets · changes pending':'Saved to Google Sheets');if(dirty)cloudTimer=setTimeout(()=>cloudFlush(),5000);}
 function cloudTables(){
  const progress=totals();
- const overview=[['Item','Value'],['Mirror direction','App → Google Sheets. Edit progress in the app.'],['Tasks complete',progress.done],['Total tasks',progress.total],['Sessions complete',progress.days],['Full mocks complete',completeResults().length],['Full mocks planned',12],['Plan start',state.settings.startDate],['Exam date',state.settings.examDate],['Usual study time',state.settings.studyTime],['Scoring','Approximate L/R conversions; W/S self or AI assessments are provisional.']];
+ const overview=[['Item','Value'],['Mirror direction','App ↔ saved cloud snapshot. Edit progress in the app; sheet cells are a viewing copy.'],['Tasks complete',progress.done],['Total tasks',progress.total],['Sessions complete',progress.days],['Full mocks complete',completeResults().length],['Full mocks planned',12],['Plan start',state.settings.startDate],['Exam date',state.settings.examDate],['Usual study time',state.settings.studyTime],['Scoring','Approximate L/R conversions; W/S self or AI assessments are provisional.']];
  const taskRows=[['Day','Planned date','Session','Task ID','Task','Complete','Custom task']];
  for(const d of DATA.schedule)for(const t of tasks(d))taskRows.push([d.day,dateFor(d.day),d.title,t.id,textOnly(t.html),!!state.checkedTasks[t.id],!!t.custom]);
  const scores=[['Mock','Assigned modules','Date','Listening /40','Reading raw','Reading denominator','Writing band','Speaking band','Exact full-mock average','Estimated overall','Assessment source','Next fix']];
@@ -194,9 +194,10 @@ async function cloudTransport(config,request){
  for(let attempt=0;attempt<4;attempt++){const receipt=await cloudReadReceipt(config.endpoint,request.requestId);if(receipt.code!=='PENDING')return receipt;await new Promise(resolve=>setTimeout(resolve,2000));}
  throw Error('No save confirmation yet. Your progress remains pending.');
 }
-function cloudError(code){return ({AUTH:'The connection key was rejected. Reconnect with the key from setupIELTSSync.',CONFLICT:'The sheet has newer progress from another connection. Review it before replacing it.',INVALID:'Google rejected the sync data. Check the setup guide or app limits.',BUSY:'Google is busy. The app will retry.',WRITE_FAILED:'The sheet update did not finish. The app will retry; check the sync Overview tab.',NOT_READY:'Run setupIELTSSync in your Google Sheet first.'})[code]||'Google did not confirm the update.';}
+function cloudError(code){return ({AUTH:'The connection key was rejected. Reconnect with the key from setupIELTSSync.',CONFLICT:'The sheet has newer progress from another connection. Review it before replacing it.',INVALID:'Google rejected the sync data. Check the setup guide or app limits.',BUSY:'Google is busy. The app will retry.',WRITE_FAILED:'The sheet update did not finish. The app will retry; check the sync Overview tab.',NOT_READY:'Run setupIELTSSync in your Google Sheet first.',UPDATE_REQUIRED:'Update Apps Script using the setup guide, then click Sync now.'})[code]||'Google did not confirm the update.';}
 async function cloudFlush(){
  if(!cloud.enabled||cloud.blocked||cloudBusy||!storageOK)return;
+ if(cloud.bridgeVersion!==2)return cloudPull();
  if(navigator.onLine===false){cloudStatus('Offline · saved here, sync pending');return;}
  if(!cloud.pending&&cloud.ack===cloudSnapshot()){cloudStatus('Saved to Google Sheets');return;}
  cloudBusy=true;const epoch=cloudEpoch;
@@ -210,7 +211,7 @@ async function cloudFlush(){
  }catch(e){if(epoch===cloudEpoch)cloudStatus('Sync pending · '+e.message);}
  finally{cloudBusy=false;if(epoch===cloudEpoch&&cloud.enabled&&!cloud.blocked&&(cloud.pending||cloud.ack!==cloudSnapshot()))cloudTimer=setTimeout(()=>cloudFlush(),30000);}
 }
-function cloudModal(){openModal(`<h2>Cloud Sync</h2><p>Your app can automatically send progress to your Google Sheet. Make changes here; the sheet is a viewing copy.</p><p id="cloudDetail" role="status">${esc(cloudMessage)}${cloud.lastSaved?' · Last confirmed: '+esc(new Date(cloud.lastSaved).toLocaleString()):''}</p><div class="actions"><a class="button" href="${SHEET_URL}" target="_blank" rel="noopener">Open Google Sheet ↗</a><a class="button" href="Google-Sheets-Sync/SETUP.html" target="_blank" rel="noopener">Setup instructions ↗</a></div>${cloud.enabled?`<p class="inline-note">Uploads start about five seconds after your last change. Keep this tab open until saved. Offline changes retry while the app is open or when reopened.</p><div class="actions"><button data-cloud="now" ${cloud.blocked?'disabled':''}>Sync now</button><button data-cloud="disconnect">Disconnect</button></div>${cloud.blocked?'<div class="banner">Sync is paused. Review your sheet, then reconnect if this browser should replace its synced copy.</div>':''}`:''}<details ${cloud.enabled&&!cloud.blocked?'':'open'}><summary>${cloud.enabled?'Reconnect or change deployment':'Connect your script'}</summary><p>First follow the setup instructions. Only connect a script you created from the supplied Code.gs file.</p><label>Web app URL<input id="cloudEndpoint" type="url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(cloud.endpoint||'')}" autocomplete="off"></label><label class="section">Connection key<input id="cloudToken" type="password" placeholder="Paste the key shown by setupIELTSSync" autocomplete="off" spellcheck="false"></label><button class="primary section" data-cloud="connect">Connect & check</button></details><p class="inline-note section">The connection key stays in this browser and is excluded from JSON backups. Google Sheet sharing stays private. The Excel file is separate.</p>`);}
+function cloudModal(){openModal(`<h2>Cloud Sync</h2><p>Use this app on your PC and laptop. It saves progress to Google Sheets and loads newer saved progress on connected devices. Make changes in the app; spreadsheet cells remain a viewing copy.</p><p id="cloudDetail" role="status">${esc(cloudMessage)}${cloud.lastSaved?' · Last confirmed: '+esc(new Date(cloud.lastSaved).toLocaleString()):''}</p><div class="actions"><a class="button" href="${SHEET_URL}" target="_blank" rel="noopener">Open Google Sheet ↗</a><a class="button" href="Google-Sheets-Sync/SETUP.html" target="_blank" rel="noopener">Setup instructions ↗</a></div>${cloud.enabled?`<p class="inline-note">Uploads start about five seconds after your last change. Keep this tab open until saved. Offline changes retry while the app is open or when reopened.</p><div class="actions"><button data-cloud="now" ${cloud.blocked&&cloud.blocked!=='UPDATE_REQUIRED'?'disabled':''}>Sync now</button><button data-cloud="reviewLoad">Load cloud progress…</button><button data-cloud="disconnect">Disconnect</button></div>${cloud.blocked?'<div class="banner">Sync is paused. If the script needs updating, follow the setup guide, then click Sync now. If both devices have changes, back up this device before loading cloud progress.</div>':''}`:''}<details ${cloud.enabled&&!cloud.blocked?'':'open'}><summary>${cloud.enabled?'Reconnect or change deployment':'Connect your script'}</summary><p>First follow the setup instructions. Only connect a script you created from the supplied Code.gs file.</p><label>Web app URL<input id="cloudEndpoint" type="url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(cloud.endpoint||'')}" autocomplete="off"></label><label class="section">Connection key<input id="cloudToken" type="password" placeholder="Paste the key shown by setupIELTSSync" autocomplete="off" spellcheck="false"></label><button class="primary section" data-cloud="connect">Connect & check</button></details><p class="inline-note section">The connection key stays in this browser and is excluded from JSON backups. Google Sheet sharing stays private. The Excel file is separate.</p>`);}
 async function cloudConnect(){
  if(cloudBusy)throw Error('Wait for the current request to finish before reconnecting.');
  if(!storageOK)throw Error('Resolve browser storage or download a backup first.');
@@ -218,24 +219,82 @@ async function cloudConnect(){
  cloudEpoch++;clearTimeout(cloudTimer);cloud.enabled=false;cloud.blocked='CONNECTING';if(!cloudPersist())return;cloudBusy=true;
  const candidate={endpoint,token,enabled:false};cloudStatus('Checking Google Sheets connection…');
  try{const receipt=await cloudTransport(candidate,{action:'hello',requestId:cloudNonce()});if(!receipt.ok)throw Error(cloudError(receipt.code));if(!Number.isSafeInteger(receipt.revision)||receipt.revision<0||receipt.sheetId!=='1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288')throw Error('This script is not connected to your expected Google Sheet.');
- cloud={...candidate,revision:receipt.revision,ack:null,pending:null,lastSaved:'',blocked:'CONFIRM'};if(!cloudPersist())return;
- openModal(`<h2>Connection verified</h2><p>${receipt.revision?'This sheet already has a synced copy. Continuing replaces the managed sync tabs with this browser’s progress. Review the sheet first if you used another device.':'Your Google Sheet is ready. The first upload will create managed IELTS sync tabs from this browser’s progress.'}</p><p>Existing unrelated tabs stay intact. All scores, task checks, error entries, notes and drafts will be sent. Continue entering progress in this app; edits in the synced tabs do not return to the app.</p><div class="actions"><a class="button" href="${SHEET_URL}" target="_blank" rel="noopener">Review sheet ↗</a><button data-act="backup">Back up this browser</button><button class="primary" data-cloud="activate">Use this browser’s progress</button><button data-cloud="disconnect">Cancel connection</button></div>`);cloudStatus('Connected · first upload awaits confirmation');
+ if(receipt.bridgeVersion!==2)throw Error('Update your Apps Script using the setup guide before connecting this device.');
+ cloud={...candidate,bridgeVersion:2,revision:receipt.revision,ack:null,pending:null,lastSaved:'',blocked:'CONFIRM'};if(!cloudPersist())return;
+ openModal(`<h2>Connection verified</h2><p>${receipt.revision?'Your saved progress is ready. Load it onto this device to continue where you left off. This replaces any local study progress, so back up local work first if needed.':'No cloud progress has been saved yet. Upload this device’s progress to start sharing it between your PC and laptop.'}</p><p>Continue entering progress in the app. Direct edits in generated spreadsheet tabs are not imported.</p><div class="actions"><button data-act="backup">Back up this device</button>${receipt.revision?'<button class="primary" data-cloud="load">Load my saved progress</button>':'<button class="primary" data-cloud="activate">Use this browser’s progress</button>'}<button data-cloud="disconnect">Cancel connection</button></div>`);cloudStatus('Connected · choose your starting progress');
  }catch(e){cloudStatus('Connection not active · '+e.message);throw e;}finally{cloudBusy=false;}
 }
 function cloudDisconnect(){cloudEpoch++;clearTimeout(cloudTimer);cloud={enabled:false};cloudPersist();cloudStatus('Cloud sync off');}
 function cloudPauseForReplacement(){if(cloudBusy)throw Error('Wait for the current sync request to finish before replacing progress.');if(cloud.enabled){cloudDisconnect();toast('Cloud sync disconnected before replacing local progress. Reconnect when ready to publish it.');}}
 document.addEventListener('click',async e=>{const button=e.target.closest('[data-cloud]');if(!button)return;try{
- const action=button.dataset.cloud;if(action==='open')cloudModal();else if(action==='connect')await cloudConnect();else if(action==='activate'){if(cloud.blocked!=='CONFIRM')throw Error('Check the connection first.');cloud.enabled=true;cloud.blocked='';if(cloudPersist()){closeModal();await cloudFlush();}}else if(action==='now')await cloudFlush();else if(action==='disconnect'){cloudDisconnect();cloudModal();}
+ const action=button.dataset.cloud;if(action==='open')cloudModal();else if(action==='connect')await cloudConnect();else if(action==='activate'){if(cloud.blocked!=='CONFIRM')throw Error('Check the connection first.');cloud.enabled=true;cloud.blocked='';if(cloudPersist()){closeModal();await cloudFlush();}}else if(action==='now')await cloudCycle();else if(action==='reviewLoad')cloudConfirmLoad();else if(action==='load'){if(cloudBusy)throw Error('Wait for the current sync to finish.');cloud.enabled=true;if(cloudPersist()){closeModal();await cloudPull(true);}}else if(action==='disconnect'){cloudDisconnect();cloudModal();}
  }catch(err){toast(err.message);}});
 function cloudInit(){
  try{const raw=localStorage.getItem(CLOUD_KEY);if(raw){const parsed=JSON.parse(raw);if(parsed.endpoint)cloudEndpoint(parsed.endpoint);if(parsed.enabled&&(!/^[a-f0-9]{64}$/.test(parsed.token)||!Number.isSafeInteger(parsed.revision)))throw Error('Invalid cloud connection');cloud=parsed;}}
  catch{cloud={enabled:false};cloudMessage='Cloud setup needs attention';}
- cloudReady=true;cloudStatus();if(cloud.enabled){if(cloud.blocked)cloudStatus('Sync paused · '+cloudError(cloud.blocked));else cloudChanged();}
- window.addEventListener('online',()=>cloudFlush());
+ cloudReady=true;cloudStatus();if(cloud.enabled){if(cloud.blocked)cloudStatus('Sync paused · '+cloudError(cloud.blocked));else cloudCycle();}
+ window.addEventListener('online',()=>cloudCycle());
+ window.addEventListener('focus',()=>cloudCycle());
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)cloudCycle();});
  window.addEventListener('beforeunload',e=>{if(cloud.enabled&&(cloud.pending||cloud.ack!==cloudSnapshot())){e.preventDefault();e.returnValue='';}});
  window.addEventListener('storage',e=>{if(e.key===CLOUD_KEY||e.key===KEY){cloudEpoch++;cloud.enabled=false;clearTimeout(cloudTimer);cloudStatus('Sync paused · another tab changed progress; reload');}});
- setInterval(()=>{if(cloud.enabled&&!cloud.blocked)cloudFlush();},60000);
+ setInterval(()=>cloudCycle(),60000);
 }
+// Private snapshots use authenticated POST + CORS, never public JSONP receipts.
+async function cloudLoadPrivate(config){
+ const requestId=cloudNonce(),controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),30000);
+ try{
+  const response=await fetch(config.endpoint,{method:'POST',mode:'cors',credentials:'omit',redirect:'follow',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({protocol:1,action:'load',requestId,token:config.token}),signal:controller.signal});
+  if(!response.ok)throw Error('Google could not return your saved progress.');
+  const value=await response.json();
+  if(value.protocol!==1||value.requestId!==requestId||!value.ok)throw Error(cloudError(value.code));
+  if(!Number.isSafeInteger(value.revision)||value.revision<0||(value.revision>0&&typeof value.snapshot!=='string'))throw Error('Invalid cloud snapshot response.');
+  return value;
+ }catch(e){throw Error('Could not load cloud progress. Check the updated Apps Script deployment and connection. '+e.message);}
+ finally{clearTimeout(timeout);}
+}
+function cloudNeedsReview(){cloud.blocked='CONFLICT';cloudPersist();cloudStatus('Both devices have changes · open Cloud Sync to review');}
+async function cloudPull(force=false){
+ if(!cloud.enabled||cloudBusy||!storageOK)return;
+ if(navigator.onLine===false){cloudStatus('Offline · using this device’s saved progress');return;}
+ cloudBusy=true;const epoch=cloudEpoch,before=cloudSnapshot();let canUpload=false;
+ try{
+  cloudStatus('Checking your latest cloud progress…');
+  const info=await cloudTransport(cloud,{action:'hello',requestId:cloudNonce()});if(epoch!==cloudEpoch)return;
+  if(!info.ok)throw Error(cloudError(info.code));
+  if(info.bridgeVersion!==2){cloud.blocked='UPDATE_REQUIRED';cloudPersist();throw Error('Update your Apps Script once to enable PC/laptop syncing. Open the setup guide in Cloud Sync.');}
+  if(!Number.isSafeInteger(info.revision)||info.revision<0)throw Error('Invalid cloud revision.');
+  cloud.bridgeVersion=2;
+  if(info.revision===cloud.revision&&!force){
+   cloud.blocked='';if(!cloudPersist())return;canUpload=true;
+   cloudStatus(cloud.pending||cloud.ack!==cloudSnapshot()?'Google Sheets · changes pending':'Saved to Google Sheets');return;
+  }
+  if(info.revision===0){cloudNeedsReview();return;}
+  if(!force&&(cloud.pending||cloud.ack!==before||cloudSnapshot()!==before)){cloudNeedsReview();return;}
+  const loaded=await cloudLoadPrivate(cloud);if(epoch!==cloudEpoch)return;
+  if(!loaded.snapshot||loaded.revision<info.revision)throw Error('The cloud snapshot changed unexpectedly. Retry without replacing local work.');
+  if(cloudSnapshot()!==before){cloudNeedsReview();return;}
+  const next=normalize(JSON.parse(loaded.snapshot),true);
+  next.activeTab=state.activeTab;next.spotlightDay=state.spotlightDay;next.timer=state.timer;next.lastBackup=state.lastBackup;
+  // Preserve the previous device copy before replacing any browser data.
+  localStorage.setItem(KEY+'_before_cloud_load',JSON.stringify(state));
+  localStorage.setItem(KEY,JSON.stringify(next));state=next;
+  cloud.revision=loaded.revision;cloud.ack=cloudSnapshot();cloud.pending=null;cloud.lastSaved=loaded.savedAt;cloud.blocked='';
+  if(!cloudPersist())return;render();cloudStatus('Saved to Google Sheets');toast('Latest progress loaded from Google Sheets.');
+ }catch(e){if(epoch===cloudEpoch)cloudStatus('Cloud check pending · '+e.message);}
+ finally{cloudBusy=false;if(epoch===cloudEpoch&&canUpload&&(cloud.pending||cloud.ack!==cloudSnapshot()))cloudChanged();}
+}
+async function cloudCycle(){
+ if(!cloud.enabled||cloudBusy||!storageOK)return;
+ if(cloud.blocked&&cloud.blocked!=='UPDATE_REQUIRED')return;
+ if(cloud.bridgeVersion!==2||cloud.blocked==='UPDATE_REQUIRED')return cloudPull();
+ if(cloud.pending||cloud.ack!==cloudSnapshot())return cloudFlush();
+ return cloudPull();
+}
+function cloudConfirmLoad(){
+ openModal('<h2>Load the latest cloud progress?</h2><p>This replaces this device’s study progress with the latest saved cloud copy. Download a backup first if this device contains work you want to keep. A recovery copy will also be kept in this browser.</p><p>Changes made while the download is running will stop the replacement.</p><div class="actions"><button data-act="backup">Download this device’s backup</button><button class="primary" data-cloud="load">Load latest cloud progress</button><button data-act="close">Cancel</button></div>');
+}
+
 globalThis.ieltsCloudChanged=cloudChanged;
 globalThis.ieltsCloudPauseForReplacement=cloudPauseForReplacement;
 cloudInit();

@@ -1,8 +1,8 @@
-/** IELTS app → Google Sheets bridge, protocol 1.
+/** IELTS cross-device sync bridge, version 2 (protocol 1 remains compatible).
  * Paste into Extensions → Apps Script in the intended spreadsheet.
  * Run setupIELTSSync, then deploy as a web app: execute as Me, access Anyone.
  * The endpoint is public; all writes require the generated connection key.
- * No scores, notes, drafts or keys are exposed by GET/JSONP.
+ * Private downloads require an authenticated POST. GET/JSONP stays receipt-only.
  */
 const IELTS_SHEET_ID = '1FUKeNVssC4Nkjm0q4sC-NSCLy5McTN6PgsCt0Jdq288';
 const IELTS_COLUMNS = {Overview:2,Tasks:7,Scores:12,Errors:9,Journal:4,Drafts:5};
@@ -26,13 +26,15 @@ function doPost(e) {
   const props=PropertiesService.getScriptProperties();
   if(props.getProperty('IELTS_READY')!=='1')return receipt_(request,{ok:false,code:'NOT_READY'});
   if(!equalKey_(request.token,props.getProperty('IELTS_TOKEN')))return receipt_(request,{ok:false,code:'AUTH'});
-  if(!['hello','save'].includes(request.action))return receipt_(request,{ok:false,code:'INVALID'});
+  if(!['hello','save','load'].includes(request.action))return receipt_(request,{ok:false,code:'INVALID'});
   const lock=LockService.getScriptLock();
   if(!lock.tryLock(3000))return receipt_(request,{ok:false,code:'BUSY'});
   let statusSheet;
   try{
     const meta=JSON.parse(props.getProperty('IELTS_COMMIT')||'{"revision":0}');
-    if(request.action==='hello')return receipt_(request,{ok:true,revision:meta.revision,sheetId:IELTS_SHEET_ID});
+    if(request.action==='hello')return receipt_(request,{ok:true,bridgeVersion:2,revision:meta.revision,savedAt:meta.savedAt||'',sheetId:IELTS_SHEET_ID});
+    // Never put private snapshots in the public receipt cache or JSONP route.
+    if(request.action==='load')return json_({protocol:1,requestId:request.requestId,ok:true,bridgeVersion:2,revision:meta.revision,savedAt:meta.savedAt||'',snapshot:meta.revision?readSnapshot_(props,meta):null});
     // A retried POST after a lost response must not write a second time.
     if(meta.requestId===request.requestId)return receipt_(request,{ok:true,revision:meta.revision,savedAt:meta.savedAt});
     if(!Number.isSafeInteger(request.expectedRevision)||request.expectedRevision!==meta.revision)return receipt_(request,{ok:false,code:'CONFLICT',revision:meta.revision});
@@ -74,6 +76,19 @@ function doGet(e) {
 }
 
 function equalKey_(a,b){if(typeof a!=='string'||typeof b!=='string'||a.length!==64||b.length!==64)return false;let diff=0;for(let i=0;i<64;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}
+function readSnapshot_(props,meta){
+  const ss=SpreadsheetApp.openById(IELTS_SHEET_ID),stored=props.getProperty('IELTS_TAB_Snapshot');
+  const sheet=ss.getSheets().find(s=>String(s.getSheetId())===stored);
+  if(!sheet||!sheet.getLastRow())throw new Error('Saved snapshot is missing.');
+  const rows=sheet.getRange(1,1,sheet.getLastRow(),2).getValues();
+  // A failed save may have written column A before commit. In that case B still
+  // contains the committed revision. Never download a partially committed save.
+  const column=[0,1].find(c=>rows[0][c]==='request:'+meta.requestId&&rows[1][c]==='revision:'+meta.revision);
+  if(column===undefined)throw new Error('No committed snapshot is available.');
+  const snapshot=rows.slice(3).map(row=>row[column]).filter(value=>typeof value==='string'&&value.startsWith('json:')).map(value=>value.slice(5)).join('');
+  if(JSON.parse(snapshot).version!==2)throw new Error('Invalid saved snapshot.');
+  return snapshot;
+}
 function json_(value){return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON);}
 function receipt_(request,value){const receipt={protocol:1,requestId:request.requestId,...value};CacheService.getScriptCache().put('receipt:'+request.requestId,JSON.stringify(receipt),600);return json_(receipt);}
 function validPayload_(r){
