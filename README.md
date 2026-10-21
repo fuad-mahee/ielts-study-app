@@ -6,6 +6,10 @@ A static 30-session IELTS study workspace with task tracking, practice scores, e
 
 https://fuad-mahee.github.io/ielts-study-app/
 
+## User manual
+
+Open the [searchable user guide](User-Guide/) or [download the 14-page PDF](User-Guide/IELTS_User_Manual.pdf). Start with sections 2-3 for daily use; sections 10-12 cover cloud sync, switching devices and the spreadsheet tabs. Both links are also available under Guide & resources in the app.
+
 ## Move existing progress to this hosted version
 
 1. In your original local app, download a full JSON backup from Settings & backup.
