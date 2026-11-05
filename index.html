@@ -167,7 +167,7 @@ function cloudTables(){
  const scores=[['Mock','Assigned modules','Date','Listening /40','Reading raw','Reading denominator','Writing band','Speaking band','Exact full-mock average','Estimated overall','Assessment source','Next fix']];
  for(const m of DATA.mocks){const e=state.mocks[m.id]||{},r=result(m,e),req=required(m);scores.push([m.id,req.join('+'),e.date||'',req.includes('l')?e.l??'':'',req.includes('r')?e.r??'':'',m.mode==='r_drill'?27:40,req.includes('w')?e.w??'':'',req.includes('s')?e.s??'':'',r.avg??'',r.band??'',e.source||'',e.note||'']);}
  const errors=[['ID','Module','Category','Mistake','Correction','Mastered','Successful retests','Created','Example']];
- for(const e of state.errors)errors.push([e.id,e.module,e.category,e.mistake,e.fix,e.fixed,e.checks.join('\n'),e.created,e.example]);
+ for(const e of state.errors)errors.push([e.id,e.module,e.category,e.mistake,e.fix,!!e.fixed,e.checks.join('\n'),e.created,!!e.example]);
  const journal=[['Type','Day or date','Minutes','Notes / completion']];
  for(const [day,note]of Object.entries(state.dayNotes))journal.push(['Reflection',day,'',note]);
  for(const e of state.sessionLog)journal.push(['Study session',e.date,e.minutes,e.note]);
@@ -232,6 +232,10 @@ document.addEventListener('click',async e=>{const button=e.target.closest('[data
 function cloudInit(){
  try{const raw=localStorage.getItem(CLOUD_KEY);if(raw){const parsed=JSON.parse(raw);if(parsed.endpoint)cloudEndpoint(parsed.endpoint);if(parsed.enabled&&(!/^[a-f0-9]{64}$/.test(parsed.token)||!Number.isSafeInteger(parsed.revision)))throw Error('Invalid cloud connection');cloud=parsed;}}
  catch{cloud={enabled:false};cloudMessage='Cloud setup needs attention';}
+ // Older builds serialized a missing optional error flag as null. Such saves
+ // were rejected before writing; rebuild only that rejected payload, retaining
+ // the revision check so newer cloud work still pauses for conflict review.
+ if(cloud.blocked==='INVALID'&&cloud.pending?.tables?.Errors?.slice(1).some(row=>row.length===9&&row[8]===null)){cloud.pending=null;cloud.blocked='';cloudPersist();}
  cloudReady=true;cloudStatus();if(cloud.enabled){if(cloud.blocked)cloudStatus('Sync paused · '+cloudError(cloud.blocked));else cloudCycle();}
  window.addEventListener('online',()=>cloudCycle());
  window.addEventListener('focus',()=>cloudCycle());
